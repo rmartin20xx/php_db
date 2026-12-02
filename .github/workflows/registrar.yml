@@ -1,0 +1,40 @@
+name: Registrar checks
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: school_db
+        ports: ["3306:3306"]
+        options: --health-cmd="mysqladmin ping" --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      SCHOOL_DB_HOST: 127.0.0.1
+      SCHOOL_DB_USER: root
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test registrar workflow
+        run: |
+          find . -name '*.php' -print0 | xargs -0 -n1 php -l
+          mysql -h 127.0.0.1 -u root school_db < Connections/school_db.sql
+          pass=$(openssl rand -hex 24)
+          printf '%s\n' "$pass" | php staff.php tester administrator
+          php -S 127.0.0.1:8080 >/tmp/registrar.log 2>&1 &
+          url=http://127.0.0.1:8080
+          curl --retry 10 --retry-connrefused -fsS -c /tmp/cookies "$url/login.php" > /tmp/form
+          token=$(sed -n 's/.*name="token" value="\([^"]*\)".*/\1/p' /tmp/form)
+          curl -fsS -b /tmp/cookies -c /tmp/cookies --data-urlencode "password=$pass" -d "username=tester&token=$token" "$url/login.php"
+          api() { curl -fsS -b /tmp/cookies -H "X-CSRF-Token: $token" -H 'Content-Type: application/json' -d "$1" "$url/api.php"; }
+          token=$(api '{"action":"list"}' | jq -er .token)
+          data='{"First_name":"Demo","Surname":"Student","Gender":"Other","Birthday":"2006-01-01","Enrolled_date":"2024-06-01"}'
+          api "$(jq -c '.+{action:"add"}' <<< "$data")"
+          id=$(api '{"action":"list"}' | jq -er '.rows[0].id')
+          api "$(jq -c --arg id "$id" '.+{action:"edit",Surname:"Updated",id:$id}' <<< "$data")"
+          api '{"action":"list"}' | jq -e '.rows[0].Surname=="Updated"'
+          api "$(jq -nc --arg id "$id" '{action:"delete",id:$id}')"
+          api '{"action":"list"}' | jq -e '.rows|length==0'
